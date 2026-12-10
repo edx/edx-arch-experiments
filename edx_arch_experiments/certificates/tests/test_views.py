@@ -39,6 +39,7 @@ _STUB_KEYS = [
     'openedx.core.djangoapps.user_api',
     'openedx.core.djangoapps.user_api.accounts',
     'openedx.core.djangoapps.user_api.accounts.permissions',
+    'openedx.core.djangoapps.user_api.models',
 ]
 
 # Snapshot whatever was already registered before we install the stubs.
@@ -61,6 +62,8 @@ _user_api = _make_module('openedx.core.djangoapps.user_api')
 _user_api_accounts = _make_module('openedx.core.djangoapps.user_api.accounts')
 _user_api_perms = _make_module('openedx.core.djangoapps.user_api.accounts.permissions')
 _user_api_perms.CanRetireUser = MagicMock()
+_user_api_models = _make_module('openedx.core.djangoapps.user_api.models')
+_user_api_models.UserRetirementStatus = MagicMock()
 
 # Ensure parent packages exist in sys.modules
 for _pkg in ('lms', 'lms.djangoapps', 'lms.djangoapps.certificates',
@@ -86,6 +89,7 @@ def _restore_sys_modules():
 # Patch target strings — centralised so a rename only needs changing here.
 _PATCH_FETCH_USER = 'edx_arch_experiments.certificates.views._fetch_certs_to_delete_for_user'
 _PATCH_FETCH_ALL = 'edx_arch_experiments.certificates.views._fetch_certs_to_delete'
+_PATCH_USER_ID = 'edx_arch_experiments.certificates.views._get_user_id_for_retirement'
 _PATCH_S3 = 'edx_arch_experiments.certificates.views.S3Client'
 
 
@@ -157,7 +161,7 @@ class TestRetireSingleCert(TestCase):
         cert = _make_cert(1, 10, _VALID_URL, verify_uuid='v1', download_uuid='d1')
         s3 = self._make_s3()
         result = views._retire_single_cert(s3, cert, 'test')
-        assert result is True
+        assert result == views.CERT_RETIRED
         s3.delete_objects_by_prefix.assert_called_once_with('verify.edx.org', 'cert/v1/')
         s3.delete_object.assert_called_once_with('verify.edx.org', 'downloads/d1/Certificate.pdf')
         cert.save.assert_called_once()
@@ -174,19 +178,19 @@ class TestRetireSingleCert(TestCase):
         return ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'denied'}}, 'DeleteObjects')
 
     @ddt.data(
-        # (url, s3_side_effect)  — all cases must return False and skip save
-        ('https://cdn.example.com/bad', None),           # bad URL: ValueError before S3 call
-        (_VALID_URL, 'client_error'),                    # S3 ClientError
-        (_VALID_URL, RuntimeError('boom')),              # unexpected exception
+        # (url, s3_side_effect, expected_result) — all failure cases skip save
+        ('https://cdn.example.com/bad', None, views.CERT_BAD_URL),    # bad URL: ValueError before S3 call
+        (_VALID_URL, 'client_error', views.CERT_S3_ERROR),            # S3 ClientError
+        (_VALID_URL, RuntimeError('boom'), views.CERT_S3_ERROR),      # unexpected exception
     )
     @ddt.unpack
-    def test_failure_returns_false_and_skips_save(self, url, s3_side_effect):
+    def test_failure_returns_reason_and_skips_save(self, url, s3_side_effect, expected_result):
         if s3_side_effect == 'client_error':
             s3_side_effect = self._client_error()
         cert = _make_cert(1, 10, url, verify_uuid='v1', download_uuid='d1')
         s3 = self._make_s3(side_effect=s3_side_effect)
         result = views._retire_single_cert(s3, cert, 'test')
-        assert result is False
+        assert result == expected_result
         cert.save.assert_not_called()
 
 
@@ -249,15 +253,34 @@ class TestRetireCertificatesS3ForUserView(_BaseViewTestCase):
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert 'username' in response.data['error']
 
+    @patch(_PATCH_USER_ID, return_value=None)
+    def test_unknown_username_returns_404(self, _mock_user_id):
+        response = self._post({'username': 'nobody'})
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
     @patch(_PATCH_FETCH_USER, return_value=[])
-    def test_no_certs_returns_200(self, _mock_fetch):
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_no_certs_returns_200(self, _mock_user_id, _mock_fetch):
         response = self._post({'username': 'retired__user_abc'})
         assert response.status_code == status.HTTP_200_OK
-        assert response.data == {'username': 'retired__user_abc', 'processed': 0, 'failed': []}
+        assert response.data == {'processed': 0, 'failed': [], 'skipped': []}
+
+    @patch(_PATCH_FETCH_USER, return_value=[])
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_response_does_not_echo_username(self, _mock_user_id, _mock_fetch):
+        response = self._post({'username': 'alice'})
+        assert 'alice' not in json.dumps(response.data)
+
+    @patch(_PATCH_FETCH_USER, return_value=[])
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_fetch_uses_resolved_user_id(self, _mock_user_id, mock_fetch):
+        self._post({'username': 'alice'})
+        mock_fetch.assert_called_once_with(10)
 
     @patch(_PATCH_S3)
     @patch(_PATCH_FETCH_USER)
-    def test_all_certs_succeed_returns_200(self, mock_fetch, _MockS3):
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_all_certs_succeed_returns_200(self, _mock_user_id, mock_fetch, _MockS3):
         mock_fetch.return_value = [
             _make_cert(1, 10, _VALID_URL,  verify_uuid='v1', download_uuid='d1'),
             _make_cert(2, 10, _VALID_URL2, verify_uuid='v2', download_uuid='d2'),
@@ -269,36 +292,46 @@ class TestRetireCertificatesS3ForUserView(_BaseViewTestCase):
 
     @patch(_PATCH_S3)
     @patch(_PATCH_FETCH_USER)
-    def test_partial_failure_returns_207(self, mock_fetch, MockS3):
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_s3_failure_returns_500(self, _mock_user_id, mock_fetch, MockS3):
+        """Any S3 failure must be a 5xx so the pipeline does not advance the learner."""
         mock_fetch.return_value = [
             _make_cert(1, 10, _VALID_URL,  verify_uuid='v1', download_uuid='d1'),
             _make_cert(2, 10, _VALID_URL2, verify_uuid='v2', download_uuid='d2'),
         ]
         MockS3.return_value.delete_objects_by_prefix.side_effect = [
             None,
-            ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'denied'}}, 'DeleteObjects'),
+            ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'denied'}}, 'ListObjectsV2'),
         ]
         response = self._post({'username': 'retired__user_abc'})
-        assert response.status_code == status.HTTP_207_MULTI_STATUS
+        assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
         assert response.data['processed'] == 1
         assert response.data['failed'] == [2]
 
     @patch(_PATCH_FETCH_USER, return_value=[_make_cert(1, 10, 'https://cdn.example.com/bad')])
-    def test_all_certs_fail_returns_207(self, _mock_fetch):
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_bad_url_is_skipped_returns_200(self, _mock_user_id, _mock_fetch):
+        """A bad URL can never succeed on retry, so it must not block the learner."""
         response = self._post({'username': 'retired__user_abc'})
-        assert response.status_code == status.HTTP_207_MULTI_STATUS
-        assert response.data['processed'] == 0
-        assert response.data['failed'] == [1]
+        assert response.status_code == status.HTTP_200_OK
+        assert response.data == {'processed': 0, 'failed': [], 'skipped': [1]}
 
     @patch(_PATCH_FETCH_USER, side_effect=RuntimeError('db error'))
-    def test_db_query_error_returns_500(self, _mock_fetch):
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_db_query_error_returns_500(self, _mock_user_id, _mock_fetch):
+        response = self._post({'username': 'retired__user_abc'})
+        assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+
+    @patch(_PATCH_USER_ID, side_effect=RuntimeError('db error'))
+    def test_retirement_lookup_error_returns_500(self, _mock_user_id):
         response = self._post({'username': 'retired__user_abc'})
         assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
 
     @patch(_PATCH_FETCH_USER, return_value=[])
-    def test_username_is_stripped(self, mock_fetch):
+    @patch(_PATCH_USER_ID, return_value=10)
+    def test_username_is_stripped(self, mock_user_id, _mock_fetch):
         self._post({'username': '  retired__user_abc  '})
-        mock_fetch.assert_called_once_with('retired__user_abc')
+        mock_user_id.assert_called_once_with('retired__user_abc')
 
 
 # ---------------------------------------------------------------------------
@@ -397,16 +430,89 @@ class TestRetireCertificatesS3View(_BaseViewTestCase):
 class TestFetchCertsToDeleteForUser(TestCase):
     """Tests for the per-user queryset helper."""
 
-    def test_calls_filter_with_correct_username(self):
+    def setUp(self):
+        super().setUp()
+        views.GeneratedCertificate.objects.filter.reset_mock()
+
+    def test_filters_by_user_id_only(self):
         mock_qs = MagicMock()
-        filter_mock = views.GeneratedCertificate.objects.filter.return_value
-        filter_mock.select_related.return_value.order_by.return_value = mock_qs
-        result = views._fetch_certs_to_delete_for_user('retired__user_abc')
-        views.GeneratedCertificate.objects.filter.assert_called_once()
+        views.GeneratedCertificate.objects.filter.return_value.order_by.return_value = mock_qs
+        result = views._fetch_certs_to_delete_for_user(10)
         call_args, call_kwargs = views.GeneratedCertificate.objects.filter.call_args
-        assert len(call_args) >= 1
-        q_arg = call_args[0]
-        assert hasattr(q_arg, 'children') or hasattr(q_arg, 'connector')
-        assert call_kwargs['download_url__icontains'] == 'https://'
-        assert call_kwargs['status'] == views.CertificateStatuses.downloadable
+        # No positional Q objects: in particular no "any retired user" OR branch.
+        assert call_args == ()
+        assert call_kwargs == {
+            'user_id': 10,
+            'download_url__icontains': 'https://',
+            'status': views.CertificateStatuses.downloadable,
+        }
         assert result == mock_qs
+
+
+# ---------------------------------------------------------------------------
+# Tests for _get_user_id_for_retirement
+# ---------------------------------------------------------------------------
+
+class TestGetUserIdForRetirement(TestCase):
+    """Tests for resolving the retiring learner from original or retired username."""
+
+    def _rows(self, *rows):
+        views.UserRetirementStatus.objects.filter.return_value = [
+            MagicMock(user_id=user_id, original_username=original, retired_username=retired)
+            for user_id, original, retired in rows
+        ]
+
+    def test_matches_original_username(self):
+        self._rows((7, 'alice', 'retired__user_x'))
+        assert views._get_user_id_for_retirement('alice') == 7
+
+    def test_matches_retired_username(self):
+        self._rows((7, 'alice', 'retired__user_x'))
+        assert views._get_user_id_for_retirement('retired__user_x') == 7
+
+    def test_case_only_match_is_ignored(self):
+        """MySQL collation is case-insensitive; only an exact match counts."""
+        self._rows((7, 'Alice', 'retired__user_x'))
+        assert views._get_user_id_for_retirement('alice') is None
+
+    def test_exact_match_chosen_over_case_variant(self):
+        self._rows((7, 'Alice', 'retired__user_x'), (8, 'alice', 'retired__user_y'))
+        assert views._get_user_id_for_retirement('alice') == 8
+
+    def test_no_match_returns_none(self):
+        self._rows()
+        assert views._get_user_id_for_retirement('alice') is None
+
+    def test_multiple_learners_returns_none(self):
+        self._rows((7, 'alice', 'retired__user_x'), (8, 'bob', 'alice'))
+        assert views._get_user_id_for_retirement('alice') is None
+
+
+# ---------------------------------------------------------------------------
+# Tests for S3Client retry behaviour
+# ---------------------------------------------------------------------------
+
+@ddt.ddt
+class TestS3ClientRetries(TestCase):
+    """Permission/config errors must not be retried; transient ones must be."""
+
+    @staticmethod
+    def _error(code):
+        return ClientError({'Error': {'Code': code, 'Message': 'x'}}, 'DeleteObject')
+
+    @ddt.data('AccessDenied', 'NoSuchBucket')
+    @patch('edx_arch_experiments.certificates.views.boto3')
+    def test_non_retryable_error_is_not_retried(self, code, mock_boto3):
+        client = mock_boto3.client.return_value
+        client.delete_object.side_effect = self._error(code)
+        with pytest.raises(ClientError):
+            views.S3Client().delete_object('bucket', 'key')
+        assert client.delete_object.call_count == 1
+
+    @patch('backoff._sync.time.sleep')
+    @patch('edx_arch_experiments.certificates.views.boto3')
+    def test_transient_error_is_retried(self, mock_boto3, _mock_sleep):
+        client = mock_boto3.client.return_value
+        client.delete_object.side_effect = [self._error('SlowDown'), {}]
+        views.S3Client().delete_object('bucket', 'key')
+        assert client.delete_object.call_count == 2

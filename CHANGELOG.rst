@@ -14,6 +14,19 @@ Change Log
 Unreleased
 **********
 
+[8.0.1] - 2026-12-10
+********************
+Fixed
+=====
+* ``retire_certs_s3_for_user`` now retires only the requested learner's certificates. The learner is
+  resolved through ``UserRetirementStatus`` (original or retired username) instead of also matching every
+  ``retired__user_`` account.
+* ``retire_certs_s3_for_user`` returns 500 instead of 207 when any S3 deletion fails, so the retirement
+  pipeline no longer advances the learner to ``CERTIFICATES_COMPLETE``. Certificates with an unrecognised
+  ``download_url`` are returned in ``skipped`` and logged for manual cleanup.
+* S3 permission/configuration errors (e.g. ``AccessDenied``) are no longer retried.
+* ``retire_certs_s3_for_user`` no longer logs or returns the learner's username.
+
 [8.0.0] - 2026-11-10
 ********************
 Added
