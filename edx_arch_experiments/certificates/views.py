@@ -20,6 +20,7 @@ from django.db.models import Q
 from lms.djangoapps.certificates.data import CertificateStatuses  # pylint: disable=import-error
 from lms.djangoapps.certificates.models import GeneratedCertificate  # pylint: disable=import-error
 from openedx.core.djangoapps.user_api.accounts.permissions import CanRetireUser  # pylint: disable=import-error
+from openedx.core.djangoapps.user_api.models import UserRetirementStatus  # pylint: disable=import-error
 from rest_framework import permissions, status
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
@@ -34,6 +35,25 @@ _RETIRED_USERNAME_PREFIX = 'retired__user_'
 
 _S3_DELETE_BATCH_SIZE = 1000
 
+# Outcomes of _retire_single_cert.
+CERT_RETIRED = 'retired'
+CERT_BAD_URL = 'bad_url'
+CERT_S3_ERROR = 'error'
+
+# S3 error codes that will never succeed on retry (permission/configuration problems).
+_NON_RETRYABLE_S3_ERROR_CODES = frozenset({
+    'AccessDenied',
+    'AllAccessDisabled',
+    'InvalidAccessKeyId',
+    'NoSuchBucket',
+    'SignatureDoesNotMatch',
+})
+
+
+def _is_non_retryable_s3_error(exc):
+    """Return True if retrying the S3 call cannot help (used as backoff ``giveup``)."""
+    return exc.response.get('Error', {}).get('Code') in _NON_RETRYABLE_S3_ERROR_CODES
+
 
 class S3Client:
     """Thin wrapper around boto3 S3 client with exponential backoff."""
@@ -41,11 +61,15 @@ class S3Client:
     def __init__(self):
         self.client = boto3.client('s3')
 
-    @backoff.on_exception(backoff.expo, ClientError, max_tries=MAX_S3_ATTEMPTS)
+    @backoff.on_exception(
+        backoff.expo, ClientError, max_tries=MAX_S3_ATTEMPTS, giveup=_is_non_retryable_s3_error,
+    )
     def delete_object(self, bucket, key):
         return self.client.delete_object(Bucket=bucket, Key=key)
 
-    @backoff.on_exception(backoff.expo, ClientError, max_tries=MAX_S3_ATTEMPTS)
+    @backoff.on_exception(
+        backoff.expo, ClientError, max_tries=MAX_S3_ATTEMPTS, giveup=_is_non_retryable_s3_error,
+    )
     def _delete_objects_batch(self, bucket, keys):
         """Delete up to 1000 keys in a single S3 DeleteObjects call."""
         response = self.client.delete_objects(
@@ -73,19 +97,42 @@ class S3Client:
             self._delete_objects_batch(bucket, batch)
 
 
-def _fetch_certs_to_delete_for_user(username):
+def _get_user_id_for_retirement(username):
     """
-    Returns a queryset of GeneratedCertificate records for the given retired
-    user that still have a downloadable PDF certificate URL.
+    Return the user_id of the learner being retired, or None.
+
+    ``username`` may be the learner's original or retired username. Returns
+    None unless exactly one learner matches.
+
+    tubular sends ``learner['user']['username']``, which it reads once at the
+    start of the run. That is normally the *original* username, even though
+    RETIRING_LMS has already renamed ``auth_user.username`` to
+    ``retired__user_...`` by the time the certificate step runs. On a resumed
+    run it can be the retired username instead. UserRetirementStatus records
+    both.
     """
-    # The retirement pipeline may pass a hashed username; rather than
-    # constructing an expected prefixed username, match either the exact
-    # username or any username already rewritten with the retired prefix.
+    candidates = UserRetirementStatus.objects.filter(
+        Q(original_username=username) | Q(retired_username=username)
+    )
+    # MySQL collation is case-insensitive, so compare exactly in Python (same
+    # approach as UserRetirementStatus.get_retirement_for_retirement_action).
+    user_ids = {
+        r.user_id for r in candidates
+        if username in (r.original_username, r.retired_username)
+    }
+    return user_ids.pop() if len(user_ids) == 1 else None
+
+
+def _fetch_certs_to_delete_for_user(user_id):
+    """
+    Returns a queryset of the given learner's GeneratedCertificate records that
+    still have a downloadable PDF certificate URL.
+    """
     return GeneratedCertificate.objects.filter(
-        (Q(user__username=username) | Q(user__username__startswith=_RETIRED_USERNAME_PREFIX)),
+        user_id=user_id,
         download_url__icontains='https://',
         status=CertificateStatuses.downloadable,
-    ).select_related('user').order_by('course_id')
+    ).order_by('course_id')
 
 
 def _fetch_certs_to_delete():
@@ -97,7 +144,7 @@ def _fetch_certs_to_delete():
     retirement pipeline), combined with a downloadable status and an HTTPS URL.
     """
     return GeneratedCertificate.objects.filter(
-        user__username__startswith='retired__user_',
+        user__username__startswith=_RETIRED_USERNAME_PREFIX,
         download_url__icontains='https://',
         status=CertificateStatuses.downloadable,
     ).select_related('user').order_by('user_id', 'course_id')
@@ -134,8 +181,11 @@ def _retire_single_cert(s3, cert, log_prefix):
     """
     Delete S3 objects for a single certificate and mark it as deleted in the DB.
 
-    Returns True on success, False on failure (already logged).
-    The caller is responsible for appending cert.id to failed_ids on False.
+    Returns one of:
+        CERT_RETIRED   S3 objects deleted and DB row marked deleted.
+        CERT_BAD_URL   download_url is not a path-style S3 URL; nothing done.
+        CERT_S3_ERROR  S3 (or other unexpected) error; DB row left unchanged.
+    Failures are logged here.
     """
     try:
         bucket, verify_prefix, download_key = _s3_keys_from_cert(cert)
@@ -144,7 +194,7 @@ def _retire_single_cert(s3, cert, log_prefix):
             '%s: skipping cert %s (user %s) — bad download_url: %s',
             log_prefix, cert.id, cert.user_id, exc,
         )
-        return False
+        return CERT_BAD_URL
 
     try:
         s3.delete_objects_by_prefix(bucket, verify_prefix)
@@ -159,41 +209,48 @@ def _retire_single_cert(s3, cert, log_prefix):
             '%s: cert %s (user %s) deleted from S3 and marked deleted in DB',
             log_prefix, cert.id, cert.user_id,
         )
-        return True
+        return CERT_RETIRED
 
     except ClientError as exc:
         log.error('%s: S3 error for cert %s (user %s): %s', log_prefix, cert.id, cert.user_id, exc)
-        return False
+        return CERT_S3_ERROR
     except Exception as exc:  # pylint: disable=broad-except
         log.exception('%s: unexpected error for cert %s (user %s): %s', log_prefix, cert.id, cert.user_id, exc)
-        return False
+        return CERT_S3_ERROR
 
 
 class RetireCertificatesS3ForUserView(APIView):
     """
     POST /api/certificates/v1/retire_certs_s3_for_user
 
-    Finds all GeneratedCertificate records for a single retired user that still
-    have a downloadable PDF URL, deletes the corresponding S3 objects, then
-    marks the DB record as deleted.
+    Finds the GeneratedCertificate records of the single learner being retired
+    that still have a downloadable PDF URL, deletes the corresponding S3
+    objects, then marks the DB records as deleted.
 
     This endpoint is designed to be called per-user as a step in the
     retirement pipeline (``retire_one_learner.py``), unlike
     ``RetireCertificatesS3View`` which processes all pending users in one batch.
 
     Request body (JSON):
-        username (str): the retired username to process (e.g. ``retired__user_...``).
+        username (str): the learner's original username or their retired
+            username (``retired__user_...``). The learner is resolved through
+            their UserRetirementStatus record.
 
     Auth: requires a JWT/OAuth token for a user with the
     ``accounts.can_retire_user`` permission.
 
     Responses:
-        200  All certificates for the user processed successfully.
-             Body: {"username": <str>, "processed": <int>, "failed": []}
-        207  Partial success — some certificates failed.
-             Body: {"username": <str>, "processed": <int>, "failed": [<cert_id>, ...]}
+        200  No S3 failures. Certificates with an unrecognised download_url
+             are listed in ``skipped`` and logged for manual cleanup.
+             Body: {"processed": <int>, "failed": [], "skipped": [<cert_id>, ...]}
         400  Missing or empty ``username`` in request body.
-        500  Unexpected error before any processing began.
+        404  No unique retirement record matches ``username``.
+        500  At least one certificate failed S3 deletion (the pipeline must not
+             advance this learner), or the database query failed.
+             Body on S3 failure: {"processed": <int>, "failed": [<cert_id>, ...], "skipped": [...]}
+
+    The username is deliberately not echoed in the response or logs: tubular
+    stores the response text on the retirement record.
     """
 
     permission_classes = (permissions.IsAuthenticated, CanRetireUser)
@@ -201,7 +258,7 @@ class RetireCertificatesS3ForUserView(APIView):
 
     def post(self, request):
         """
-        Delete S3 certificate files for a single retired learner and mark the
+        Delete S3 certificate files for a single retiring learner and mark the
         corresponding GeneratedCertificate records as deleted in the database.
         """
         username = request.data.get('username', '').strip()
@@ -211,38 +268,59 @@ class RetireCertificatesS3ForUserView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        s3 = S3Client()
-
         try:
-            certs = list(_fetch_certs_to_delete_for_user(username))
+            user_id = _get_user_id_for_retirement(username)
+            if user_id is None:
+                log.error('retire_certs_s3_for_user: no unique retirement record matches the requested username')
+                return Response(
+                    {'error': 'No retirement record found for this username.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            certs = list(_fetch_certs_to_delete_for_user(user_id))
         except Exception as exc:  # pylint: disable=broad-except
-            log.exception('retire_certs_s3_for_user: failed to query certificates for user %s: %s', username, exc)
+            log.exception('retire_certs_s3_for_user: failed to query certificates: %s', exc)
             return Response(
                 {'error': 'Failed to query certificates from database.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        log.info('retire_certs_s3_for_user: processing %d certificate(s) for user %s', len(certs), username)
+        log.info('retire_certs_s3_for_user: processing %d certificate(s) for user_id %s', len(certs), user_id)
 
+        s3 = S3Client()
         processed = 0
         failed_ids = []
+        skipped_ids = []
 
         for cert in certs:
-            if _retire_single_cert(s3, cert, 'retire_certs_s3_for_user'):
+            result = _retire_single_cert(s3, cert, 'retire_certs_s3_for_user')
+            if result == CERT_RETIRED:
                 processed += 1
+            elif result == CERT_BAD_URL:
+                skipped_ids.append(cert.id)
             else:
                 failed_ids.append(cert.id)
 
-        response_data = {'username': username, 'processed': processed, 'failed': failed_ids}
+        response_data = {'processed': processed, 'failed': failed_ids, 'skipped': skipped_ids}
 
         if failed_ids:
-            log.warning(
-                'retire_certs_s3_for_user: completed %d certificate(s) for user %s with %d failure(s): cert_ids=%s',
-                processed + len(failed_ids), username, len(failed_ids), failed_ids,
+            # 5xx so tubular retries and then marks the learner ERRORED rather
+            # than advancing to CERTIFICATES_COMPLETE.
+            log.error(
+                'retire_certs_s3_for_user: user_id %s: %d certificate(s) failed S3 deletion: cert_ids=%s',
+                user_id, len(failed_ids), failed_ids,
             )
-            return Response(response_data, status=status.HTTP_207_MULTI_STATUS)
+            return Response(response_data, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        log.info('retire_certs_s3_for_user: completed %d certificate(s) for user %s successfully', processed, username)
+        if skipped_ids:
+            # A bad URL can never succeed on retry, so don't block the learner;
+            # log at ERROR so it is picked up for manual cleanup.
+            log.error(
+                'retire_certs_s3_for_user: user_id %s: %d certificate(s) have an unrecognised download_url '
+                'and need manual cleanup: cert_ids=%s',
+                user_id, len(skipped_ids), skipped_ids,
+            )
+
+        log.info('retire_certs_s3_for_user: user_id %s: %d certificate(s) retired', user_id, processed)
         return Response(response_data, status=status.HTTP_200_OK)
 
 
@@ -332,7 +410,7 @@ class RetireCertificatesS3View(APIView):
                     failed_ids.append(cert.id)
                 continue
 
-            if _retire_single_cert(s3, cert, 'retire_certs_s3'):
+            if _retire_single_cert(s3, cert, 'retire_certs_s3') == CERT_RETIRED:
                 processed += 1
             else:
                 failed_ids.append(cert.id)
